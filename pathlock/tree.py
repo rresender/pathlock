@@ -1,4 +1,4 @@
-"""The puzzle model: a bit-driven tree whose walk becomes a ChaCha20 key.
+"""The puzzle model: a bit-driven tree whose walk becomes a 32-byte cipher key.
 
 Node layout (also used in the generated C):  [u32 value][u16 child0][u16 child1]
 Node 0 is the trap: both children point back to 0.
@@ -10,13 +10,8 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 
-from . import ciphers
+from . import ciphers, mixes
 
-M32 = 0xFFFFFFFF
-
-
-def rotl32(x: int, n: int) -> int:
-    return ((x << n) | (x >> (32 - n))) & M32
 
 
 BIT_ORDERS = ("lsb", "msb", "shuffle")
@@ -64,6 +59,7 @@ class Puzzle:
     ciphertext: bytes = b""
     bit_order: str = "lsb"
     order: list[int] = field(default_factory=list)   # only used by "shuffle"
+    mix: str = "rotl-add"
 
     @property
     def nbits(self) -> int:
@@ -79,13 +75,16 @@ class Puzzle:
         bits = licence_bits(lic, self.positions)
         k = [0] * 8
         node = self.roots[bits[0]]
-        h = (rotl32(self.nodes[node][0] ^ self.mix_seed, self.mix_rot) + self.mix_add) & M32
+        h = self._mix(self.mix_seed, self.nodes[node][0])
         k[0] = h
         for i in range(1, self.nbits):
             node = self.nodes[node][1 + bits[i]]
-            h = (rotl32(h ^ self.nodes[node][0], self.mix_rot) + self.mix_add) & M32
+            h = self._mix(h, self.nodes[node][0])
             k[i & 7] ^= h
         return struct.pack("<8I", *k)
+
+    def _mix(self, h: int, v: int) -> int:
+        return mixes.apply(self.mix, h, v, self.mix_rot, self.mix_add)
 
     def decrypt(self, lic: bytes) -> bytes:
         return ciphers.get(self.cipher).encrypt(self.derive_key(lic), self.iv, self.ciphertext)

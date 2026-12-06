@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from pathlock import ciphers, gen, header  # noqa: E402
+from pathlock import build, ciphers, gen, header, mixes  # noqa: E402
 from pathlock.ciphers import chacha20, rc4, salsa20, xtea_ctr  # noqa: E402
 
 KEY, SECRET = b"open_sesame!", b"FLAG{paths_all_the_way_down_and_then_some}"
@@ -72,6 +72,50 @@ class GenerateAndSolve(unittest.TestCase):
         self.assertEqual(licence_bits(b"A", bit_positions("lsb", 8)), [1, 0, 0, 0, 0, 0, 1, 0])
         self.assertEqual(licence_bits(b"A", bit_positions("msb", 8)), [0, 1, 0, 0, 0, 0, 0, 1])
 
+    def test_every_mix(self):
+        for name in mixes.NAMES:
+            for seed in range(4):
+                p = gen.build(KEY, SECRET, seed=seed, mix=name)
+                self.assertEqual(p.live_paths(), [KEY], (name, seed))
+                self.assertEqual(header.parse(header.render(p)).mix, name)
+
+    def test_mix_depends_on_every_node(self):
+        # a different node value must give a different hash, or a node could be skipped
+        for name in mixes.NAMES:
+            outs = {mixes.apply(name, 0x12345678, v, 13, 0x9E3779B1) for v in range(2000)}
+            self.assertEqual(len(outs), 2000, name)
+
+    def test_extra_live_paths_do_not_decrypt(self):
+        for order in ("lsb", "msb", "shuffle"):
+            for k in (1, 3, 8):
+                p = gen.build(KEY, SECRET, seed=k, extra_live=k, bit_order=order)
+                paths = p.live_paths()
+                self.assertEqual(len(paths), 1 + k, (order, k))
+                self.assertIn(KEY, paths)
+                good = [x for x in paths if p.decrypt(x).startswith(b"FLAG{")]
+                self.assertEqual(good, [KEY])
+                self.assertTrue(all(0x21 <= c < 0x7F for x in paths if x != KEY for c in x))
+
+    def test_fake_keys_look_like_the_real_one(self):
+        import random
+        real = b"r3v3rs3_m3!"
+        for seed in range(20):
+            for fake in gen._fake_keys(real, 8, random.Random(seed)):
+                self.assertNotEqual(fake, real)
+                self.assertEqual(len(fake), len(real))
+                diff = sum(a != b for a, b in zip(fake, real))
+                self.assertLessEqual(diff, 3, fake)          # a typo, not a rewrite
+
+    def test_fake_keys_on_tiny_key(self):
+        import random
+        self.assertEqual(len(gen._fake_keys(b"7", 32, random.Random(0))), 32)
+
+    def test_levels(self):
+        for level, preset in gen.LEVELS.items():
+            p = gen.build(KEY, SECRET, seed=4, **preset)
+            self.assertEqual(p.count_live(), 1 + preset["extra_live"], level)
+            self.assertTrue(p.decrypt(KEY).startswith(SECRET), level)
+
     def test_wrong_key_fails(self):
         for name in ciphers.NAMES:
             p = gen.build(KEY, SECRET, seed=1, cipher=name)
@@ -102,6 +146,48 @@ class GenerateAndSolve(unittest.TestCase):
             gen.build(b"tab\there", SECRET)
         with self.assertRaises(ValueError):
             gen.build(KEY, SECRET, cipher="des")
+        with self.assertRaises(ValueError):
+            gen.build(KEY, SECRET, mix="md5")
+        with self.assertRaises(ValueError):
+            gen.build(KEY, SECRET, extra_live=99)
+
+
+class BuildCommands(unittest.TestCase):
+    def cmd(self, target="Linux", **kw):
+        kw.setdefault("cc", "gcc")
+        return build.command(Path("c.c"), Path("bin"), build.BuildOptions(**kw), target_os=target)
+
+    def test_linux_flags(self):
+        self.assertEqual(self.cmd(), [["gcc", "-O2", "-s", "-o", "bin", "c.c"]])
+        self.assertIn("-no-pie", self.cmd(pie=False)[0])
+        self.assertIn("-pie", self.cmd(pie=True)[0])
+        self.assertIn("-static", self.cmd(static=True)[0])
+        self.assertIn("-static-pie", self.cmd(static=True, pie=True)[0])
+        self.assertNotIn("-s", self.cmd(strip=False)[0])
+        c = self.cmd(opt="0", extra=("-m32",))[0]
+        self.assertEqual(c[1], "-O0")
+        self.assertIn("-m32", c)
+
+    def test_macos_strips_after_linking_and_refuses_impossible(self):
+        self.assertEqual(self.cmd("Darwin")[1], ["strip", "bin"])
+        with self.assertRaises(ValueError):
+            self.cmd("Darwin", pie=False)
+        with self.assertRaises(ValueError):
+            self.cmd("Darwin", static=True)
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("nm"), "needs cc and nm")
+    def test_strip_removes_function_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            p = gen.build(KEY, SECRET, seed=2)
+            (out / "tables.h").write_text(header.render(p))
+            (out / "crackme.c").write_text(header.render_source(p))
+            names = lambda: subprocess.run(["nm", str(out / "crackme")], capture_output=True,
+                                           text=True).stdout
+            build.compile_crackme(out, build.BuildOptions(opt="0", strip=False))
+            self.assertIn("derive_key", names())
+            build.compile_crackme(out, build.BuildOptions(opt="0"))
+            self.assertNotIn("derive_key", names())
 
 
 @unittest.skipUnless(shutil.which("cc"), "no C compiler")
@@ -109,12 +195,15 @@ class CompiledCrackme(unittest.TestCase):
     """The C half of every plugin must agree with the Python half."""
 
     def test_binary_accepts_only_the_key(self):
-        combos = [(name, "lsb") for name in ciphers.NAMES] + [("chacha20", "msb"), ("rc4", "shuffle")]
-        for name, order in combos:
-            with self.subTest(cipher=name, bit_order=order), tempfile.TemporaryDirectory() as tmp:
+        combos = ([dict(cipher=c) for c in ciphers.NAMES] + [dict(mix=m) for m in mixes.NAMES]
+                  + [dict(bit_order="msb"), dict(cipher="rc4", bit_order="shuffle")]
+                  + [dict(gen.LEVELS[lv]) for lv in gen.LEVELS])
+        for opts in combos:
+            with self.subTest(**opts), tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp)
-                p = gen.build(KEY, SECRET, nodes=700, decoy_depth=5, seed=11, cipher=name,
-                              bit_order=order)
+                opts.setdefault("nodes", 700)
+                opts.setdefault("decoy_depth", 5)
+                p = gen.build(KEY, SECRET, seed=11, **opts)
                 (out / "tables.h").write_text(header.render(p))
                 (out / "crackme.c").write_text(header.render_source(p))
                 subprocess.run(["cc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",

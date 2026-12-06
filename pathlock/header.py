@@ -4,11 +4,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from . import ciphers
+from . import ciphers, mixes
 from .tree import Puzzle
 
 TEMPLATE = Path(__file__).parent / "template" / "crackme.c"
 CIPHER_SLOT = "/*@CIPHER@*/"
+MIX_SLOT = "/*@MIX@*/"
 
 
 _BIT_POS = {"lsb": "(i)", "msb": "((i) ^ 7)", "shuffle": "(order[i])"}
@@ -35,6 +36,7 @@ def render(p: Puzzle) -> str:
         f'#define PATHLOCK_CIPHER "{p.cipher}"',
         f"#define LIC_LEN    {p.lic_len}",
         f"#define N_NODES    {len(p.nodes)}",
+        f'#define MIX_NAME   "{p.mix}"',
         f"#define MIX_SEED   0x{p.mix_seed:08x}u",
         f"#define MIX_ADD    0x{p.mix_add:08x}u",
         f"#define MIX_ROT    {p.mix_rot}",
@@ -71,7 +73,8 @@ def render(p: Puzzle) -> str:
 
 def render_source(p: Puzzle) -> str:
     """crackme.c with the chosen cipher pasted in."""
-    return TEMPLATE.read_text().replace(CIPHER_SLOT, ciphers.c_source(p.cipher).rstrip())
+    src = TEMPLATE.read_text().replace(MIX_SLOT, mixes.c_function(p.mix))
+    return src.replace(CIPHER_SLOT, ciphers.c_source(p.cipher).rstrip())
 
 
 def _define(text: str, name: str) -> str:
@@ -105,5 +108,5 @@ def parse(text: str) -> Puzzle:
         mix_seed=num(_define(text, "MIX_SEED")), mix_add=num(_define(text, "MIX_ADD")),
         mix_rot=num(_define(text, "MIX_ROT")), cipher=_define(text, "PATHLOCK_CIPHER").strip('"'),
         iv=_array(text, "iv"), prefix=prefix, ciphertext=_array(text, "ciphertext"),
-        bit_order=bit_order, order=order,
+        bit_order=bit_order, order=order, mix=_define(text, "MIX_NAME").strip('"'),
     )

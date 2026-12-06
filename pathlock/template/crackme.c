@@ -24,16 +24,18 @@ static inline void put_le32(uint8_t *p, uint32_t v)
 /* bit of the input read at step i: BIT_POS (from tables.h) picks which one */
 #define LIC_BIT(lic, i) (((lic)[BIT_POS(i) >> 3] >> (BIT_POS(i) & 7)) & 1)
 
+/*@MIX@*/
+
 /* walk the tree: one bit of input per step, every visited node mixed into the key */
 static void derive_key(const uint8_t lic[LIC_LEN], uint8_t key[32])
 {
     uint32_t k[8] = {0};
     uint16_t node = roots[LIC_BIT(lic, 0)];
-    uint32_t h = ROTL(nodes[node].value ^ MIX_SEED, MIX_ROT) + MIX_ADD;
+    uint32_t h = mix(MIX_SEED, nodes[node].value);
     k[0] = h;
     for (int i = 1; i < LIC_LEN * 8; i++) {
         node = nodes[node].child[LIC_BIT(lic, i)];
-        h = ROTL(h ^ nodes[node].value, MIX_ROT) + MIX_ADD;
+        h = mix(h, nodes[node].value);
         k[i & 7] ^= h;
     }
     for (int i = 0; i < 8; i++)
